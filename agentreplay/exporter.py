@@ -65,6 +65,7 @@ def _build_request_body(config: Config, spans: List[Span]) -> bytes:
     body_dict = {
         "agent_version": config.agent_version,
         "framework": config.framework,
+        "environment": config.environment,
         "spans": [span.to_dict() for span in spans],
     }
     if config.project_id:
