@@ -56,6 +56,7 @@ class Run(Base):
     project_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
     agent_version: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     framework: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    environment: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
