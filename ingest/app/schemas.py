@@ -37,6 +37,7 @@ class SpanBatchIn(BaseModel):
 
     agent_version: Optional[str] = None
     framework: Optional[str] = None
+    environment: Optional[str] = None
     spans: List[SpanIn] = Field(max_length=5000)
 
 
@@ -64,6 +65,7 @@ class RunOut(BaseModel):
     project_id: str
     agent_version: Optional[str]
     framework: Optional[str]
+    environment: Optional[str]
     started_at: datetime
     last_seen_at: datetime
     status: str
@@ -146,6 +148,7 @@ def run_to_out(run: Run) -> RunOut:
         project_id=run.project_id,
         agent_version=run.agent_version,
         framework=run.framework,
+        environment=run.environment,
         started_at=run.started_at,
         last_seen_at=run.last_seen_at,
         status=run.status,
