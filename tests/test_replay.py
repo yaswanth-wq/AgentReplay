@@ -494,3 +494,31 @@ def test_mock_tools_mode_tracks_called_sites_through_real_tool_decorator():
         assert run.called_sites() == {search.__qualname__}
         assert unused_tool.__qualname__ not in run.called_sites()
         assert run.consumed_count() == 1
+
+
+def test_recordedrun_rejects_non_list_spans():
+    with pytest.raises(ValueError, match="spans must be a list"):
+        RecordedRun({"id": "span-1"})
+
+
+def test_recordedrun_reports_invalid_span_index():
+    with pytest.raises(ValueError, match=r"spans\[1\].*expected a Span or span object"):
+        RecordedRun([_span("search", 0, "fp-0"), None])
+
+
+@pytest.mark.parametrize(
+    "span",
+    [
+        {"type": "llm", "name": "chat", "fingerprint": "fp"},
+        {"type": "tool", "id": "tool-1", "fingerprint": "fp"},
+        {"type": "llm", "id": "span-1", "name": "chat"},
+    ],
+)
+def test_recordedrun_rejects_missing_replay_fields(span):
+    with pytest.raises(ValueError, match=r"spans\[0\]"):
+        RecordedRun([span])
+
+
+def test_recordedrun_preserves_non_replayable_spans():
+    run = RecordedRun([{"id": "node-1", "type": "node"}])
+    assert run.remaining_count() == 0
