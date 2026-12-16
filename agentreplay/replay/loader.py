@@ -44,6 +44,13 @@ def _validate_trace_data(data: Any, label: str) -> dict:
             )
 
         span_type = span.get("type")
+        if span_type is None:
+            continue
+        if not isinstance(span_type, str):
+            raise TraceFetchError(
+                label,
+                f"invalid trace at {location}.type: expected a string",
+            )
         if span_type not in _REPLAYABLE_SPAN_TYPES:
             continue
 
