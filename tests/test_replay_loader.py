@@ -144,3 +144,79 @@ def test_load_run_from_file_non_object_json_raises_trace_fetch_error(tmp_path):
 
     with pytest.raises(TraceFetchError, match="missing the required 'spans' key"):
         loader.load_run_from_file(trace_file)
+
+
+def test_load_run_from_file_rejects_non_list_spans(tmp_path):
+    import json
+
+    trace_file = tmp_path / "trace.json"
+    trace_file.write_text(json.dumps({"spans": {"id": "s1"}}))
+
+    with pytest.raises(TraceFetchError, match="'spans' must be a list"):
+        loader.load_run_from_file(trace_file)
+
+
+def test_load_run_from_file_reports_non_object_span_index(tmp_path):
+    import json
+
+    trace_file = tmp_path / "trace.json"
+    trace_file.write_text(json.dumps({"spans": [{"id": "node-1"}, None]}))
+
+    with pytest.raises(TraceFetchError, match=r"spans\[1\].*expected an object"):
+        loader.load_run_from_file(trace_file)
+
+
+@pytest.mark.parametrize(
+    ("span", "field"),
+    [
+        ({"type": "llm", "name": "chat", "fingerprint": "fp"}, "'id'"),
+        ({"type": "tool", "id": "tool-1", "fingerprint": "fp"}, "'name'"),
+        ({"type": "llm", "id": "span-1", "name": "chat"}, "'fingerprint'"),
+        (
+            {"type": "llm", "id": "span-1", "name": "chat", "fingerprint": "fp", "input": []},
+            "spans[0].input",
+        ),
+    ],
+)
+def test_load_run_from_file_reports_invalid_replayable_span_fields(
+    tmp_path, span, field
+):
+    import json
+
+    trace_file = tmp_path / "trace.json"
+    trace_file.write_text(json.dumps({"spans": [span]}))
+
+    with pytest.raises(TraceFetchError, match=field):
+        loader.load_run_from_file(trace_file)
+
+
+def test_load_run_from_file_preserves_minimal_span_file(tmp_path):
+    import json
+
+    trace_file = tmp_path / "trace.json"
+    payload = {"spans": [{"id": "node-1"}, {"id": "node-2"}]}
+    trace_file.write_text(json.dumps(payload))
+
+    assert loader.load_run_from_file(trace_file) == payload
+
+
+def test_fetch_run_validates_response_shape(monkeypatch):
+    monkeypatch.setattr(
+        loader,
+        "_build_client",
+        _client_for(lambda request: httpx.Response(200, json={"spans": None})),
+    )
+
+    with pytest.raises(TraceFetchError, match="'spans' must be a list"):
+        loader.fetch_run("run-1", endpoint="http://ingest.test", api_key="k")
+
+
+def test_fetch_run_wraps_invalid_json_response(monkeypatch):
+    monkeypatch.setattr(
+        loader,
+        "_build_client",
+        _client_for(lambda request: httpx.Response(200, text="not json")),
+    )
+
+    with pytest.raises(TraceFetchError, match="invalid JSON"):
+        loader.fetch_run("run-1", endpoint="http://ingest.test", api_key="k")
