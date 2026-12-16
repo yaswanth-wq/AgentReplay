@@ -174,7 +174,7 @@ def test_load_run_from_file_reports_non_object_span_index(tmp_path):
         ({"type": "llm", "id": "span-1", "name": "chat"}, "'fingerprint'"),
         (
             {"type": "llm", "id": "span-1", "name": "chat", "fingerprint": "fp", "input": []},
-            "spans[0].input",
+            r"spans\\[0\\]\\.input",
         ),
     ],
 )
