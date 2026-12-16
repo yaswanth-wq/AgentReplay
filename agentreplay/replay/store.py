@@ -1,12 +1,8 @@
 """Recorded-call matching for replay (CLAUDE.md §3.4).
 
-Keys recorded LLM-call spans by call site (the span `name`, e.g.
-"anthropic.messages.create" — recording is per class+method, so the name
-already identifies the call site uniquely) and matches a live call against
-that call site's recorded calls: fingerprint match first, falling back to
-the next not-yet-consumed call in original recorded order. No match at all
-means the call site is exhausted (or was never recorded) — the caller
-(`client.py`) turns that into a `ReplayDivergence`.
+Keys recorded LLM-call spans by call site and matches live calls against
+recorded calls: fingerprint match first, falling back to the next
+not-yet-consumed call in original recorded order.
 """
 
 from __future__ import annotations
@@ -16,14 +12,16 @@ from typing import Any, Dict, List, Optional, Set
 
 from ..fingerprint import compute_fingerprint
 
+_REPLAYABLE_SPAN_TYPES = {"llm", "tool"}
+
 
 @dataclass
 class RecordedCall:
-    """One recorded `type="llm"` span, as seen by the replay matcher."""
+    """One recorded llm/tool span, as seen by the replay matcher."""
 
     span_id: str
     name: str
-    sequence: int  # 0-based position among calls sharing `name`, in recorded order
+    sequence: int
     fingerprint: str
     input: dict
     output: Optional[Any]
@@ -38,14 +36,12 @@ class CallSiteQueue:
         self._calls = calls
 
     def resolve(self, request_fingerprint: str) -> Optional[RecordedCall]:
-        # 1. Fingerprint match among not-yet-consumed calls, anywhere in the
-        #    queue (a retried/repeated call later in the trace should still
-        #    match its own content, not just the next position).
+        # Prefer a fingerprint match, even if calls arrive out of order.
         for call in self._calls:
             if not call.consumed and call.fingerprint == request_fingerprint:
                 call.consumed = True
                 return call
-        # 2. Fall back to the next not-yet-consumed call in recorded order.
+        # Preserve the existing sequence fallback.
         for call in self._calls:
             if not call.consumed:
                 call.consumed = True
@@ -65,43 +61,90 @@ class CallSiteQueue:
         return any(call.consumed for call in self._calls)
 
     def last_request(self) -> Optional[dict]:
-        """The most recently recorded call's `input` (chunk 3.3's diff reference point).
-
-        Independent of `consumed` state — used as the "expected" side of a
-        `ReplayDivergence` diff, which should point at the closest available
-        reference even when every recorded call here is already consumed.
-        """
+        """Return the most recently recorded request, regardless of consumed state."""
         return self._calls[-1].input if self._calls else None
 
 
-def _coerce_span(raw: Any) -> dict:
-    """Accept a `Span`, a `Span.to_dict()` dict, or an ingest-API span dict."""
+def _coerce_span(raw: Any, index: int) -> dict:
+    """Accept a Span, Span.to_dict(), or ingest-API span dictionary."""
     if isinstance(raw, dict):
-        return raw
-    to_dict = getattr(raw, "to_dict", None)
-    if callable(to_dict):
-        return to_dict()
-    raise TypeError(f"cannot use {type(raw)!r} as a recorded span")
+        data = raw
+    else:
+        to_dict = getattr(raw, "to_dict", None)
+        if not callable(to_dict):
+            raise ValueError(
+                f"invalid trace at spans[{index}]: expected a Span or span object, "
+                f"got {type(raw).__name__}"
+            )
+        data = to_dict()
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"invalid trace at spans[{index}]: Span.to_dict() must return an object"
+        )
+    return data
+
+
+def _validate_replayable_span(data: dict, index: int, span_type: str) -> None:
+    """Validate fields accessed directly by the replay matcher."""
+    actual_type = data.get("type")
+    if actual_type != span_type:
+        return
+
+    location = f"spans[{index}]"
+    for field_name in ("id", "name", "fingerprint"):
+        value = data.get(field_name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"invalid replayable span at {location}: "
+                f"'{field_name}' must be a non-empty string"
+            )
+
+    input_value = data.get("input")
+    if input_value is not None and not isinstance(input_value, dict):
+        raise ValueError(
+            f"invalid replayable span at {location}.input: expected an object"
+        )
+
+    error_value = data.get("error")
+    if error_value is not None and not isinstance(error_value, dict):
+        raise ValueError(
+            f"invalid replayable span at {location}.error: expected an object or null"
+        )
+
+    started_at = data.get("started_at")
+    if started_at is not None and not isinstance(started_at, str):
+        raise ValueError(
+            f"invalid replayable span at {location}.started_at: "
+            "expected a string or null"
+        )
 
 
 class RecordedRun:
     """A loaded trace (or subset of it), grouped into per-call-site queues.
 
-    `span_type` selects which span kind this run indexes/matches against —
-    `"llm"` (chunk 3.1, call sites are e.g. `"anthropic.messages.create"`)
-    or `"tool"` (chunk 3.2, call sites are `@agentreplay.tool` names).
-    Build one `RecordedRun` per type you need to replay against the same
-    `spans` list (see `agentreplay/replay/client.py: ReplaySession`) — the
-    two types' call-site names share no namespace collision risk since
-    they're indexed in entirely separate `RecordedRun` instances.
+    span_type selects which span kind this run indexes: "llm" or "tool".
     """
 
     def __init__(self, spans: List[Any], span_type: str = "llm") -> None:
-        coerced = [_coerce_span(raw) for raw in spans]
+        if not isinstance(spans, list):
+            raise ValueError(
+                f"invalid trace: spans must be a list, got {type(spans).__name__}"
+            )
+        if span_type not in _REPLAYABLE_SPAN_TYPES:
+            raise ValueError(
+                f"span_type must be one of {sorted(_REPLAYABLE_SPAN_TYPES)}, "
+                f"got {span_type!r}"
+            )
+
+        coerced = []
+        for index, raw in enumerate(spans):
+            data = _coerce_span(raw, index)
+            _validate_replayable_span(data, index, span_type)
+            coerced.append(data)
+
         matching_spans = [s for s in coerced if s.get("type") == span_type]
-        # `started_at` is an ISO-8601 string (Span.to_dict()) so lexical sort
-        # is chronological. Defensive: callers (e.g. the ingest API) already
-        # return spans in this order, but replay correctness depends on it.
+        # Span.to_dict() emits ISO-8601 strings, so lexical order is chronological.
         matching_spans.sort(key=lambda s: s.get("started_at") or "")
 
         per_site: Dict[str, List[RecordedCall]] = {}
@@ -136,7 +179,7 @@ class RecordedRun:
         return len(queue) if queue is not None else 0
 
     def last_request(self, call_site: str) -> Optional[dict]:
-        """The most recently recorded request at `call_site`, or `None` if never recorded."""
+        """Return the latest recorded request at a call site, or None."""
         queue = self._queues.get(call_site)
         return queue.last_request() if queue is not None else None
 
@@ -144,9 +187,7 @@ class RecordedRun:
         return sum(queue.remaining() for queue in self._queues.values())
 
     def consumed_count(self) -> int:
-
         return sum(queue.consumed_count() for queue in self._queues.values())
 
     def called_sites(self) -> Set[str]:
-
         return {name for name, queue in self._queues.items() if queue.any_consumed()}
