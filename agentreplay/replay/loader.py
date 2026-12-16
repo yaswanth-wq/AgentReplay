@@ -1,38 +1,88 @@
-"""Load a recorded trace for replay (chunk 3.4, + Day 3 backlog: local files).
-
-`replay_mode()` (chunk 3.1/3.2) takes an already-loaded `spans` list — it
-deliberately doesn't know how that list was obtained, so it works equally
-well against a live `GET /v1/runs/{run_id}` response, a `Span.to_dict()`
-list built in a test, or a local JSON dump. This module provides both:
-`fetch_run()` (the ingest API path) and `load_run_from_file()` (a trace
-shared offline — a redacted export for a bug report, or a design partner's
-call without API access — no credentials needed at all).
-"""
+"""Load a recorded trace for replay, from the API or a local JSON file."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 
 import httpx
 
 from .exceptions import TraceFetchError
 
 RUNS_PATH = "/v1/runs"
+_REPLAYABLE_SPAN_TYPES = {"llm", "tool"}
 
 
 def _build_client(timeout: float) -> httpx.Client:
     return httpx.Client(timeout=timeout)
 
 
-def fetch_run(run_id: str, *, endpoint: str, api_key: str, timeout: float = 30.0) -> dict:
-    """`GET {endpoint}/v1/runs/{run_id}` — returns the decoded `RunDetailOut` JSON.
+def _validate_trace_data(data: Any, label: str) -> dict:
+    """Validate trace structure before replay or fixture generation."""
+    if not isinstance(data, dict) or "spans" not in data:
+        raise TraceFetchError(
+            label,
+            f"'{label}' is missing the required 'spans' key "
+            "(expected the same shape as GET /v1/runs/{run_id})",
+        )
 
-    Raises `TraceFetchError` on any failure (network error, timeout, 401,
-    404, or any other non-2xx response) — one exception type for the CLI
-    to catch regardless of which step failed.
-    """
+    spans = data["spans"]
+    if not isinstance(spans, list):
+        raise TraceFetchError(
+            label,
+            f"invalid trace: 'spans' must be a list, got {type(spans).__name__}",
+        )
+
+    for index, span in enumerate(spans):
+        location = f"spans[{index}]"
+        if not isinstance(span, dict):
+            raise TraceFetchError(
+                label,
+                f"invalid trace at {location}: expected an object, "
+                f"got {type(span).__name__}",
+            )
+
+        span_type = span.get("type")
+        if span_type not in _REPLAYABLE_SPAN_TYPES:
+            continue
+
+        for field_name in ("id", "name", "fingerprint"):
+            value = span.get(field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise TraceFetchError(
+                    label,
+                    f"invalid replayable span at {location}: "
+                    f"'{field_name}' must be a non-empty string",
+                )
+
+        input_value = span.get("input")
+        if input_value is not None and not isinstance(input_value, dict):
+            raise TraceFetchError(
+                label,
+                f"invalid replayable span at {location}.input: expected an object",
+            )
+
+        error_value = span.get("error")
+        if error_value is not None and not isinstance(error_value, dict):
+            raise TraceFetchError(
+                label,
+                f"invalid replayable span at {location}.error: expected an object or null",
+            )
+
+        started_at = span.get("started_at")
+        if started_at is not None and not isinstance(started_at, str):
+            raise TraceFetchError(
+                label,
+                f"invalid replayable span at {location}.started_at: "
+                "expected a string or null",
+            )
+
+    return data
+
+
+def fetch_run(run_id: str, *, endpoint: str, api_key: str, timeout: float = 30.0) -> dict:
+    """Fetch a run and validate its trace structure."""
     url = f"{endpoint.rstrip('/')}{RUNS_PATH}/{run_id}"
     client = _build_client(timeout)
     try:
@@ -51,19 +101,16 @@ def fetch_run(run_id: str, *, endpoint: str, api_key: str, timeout: float = 30.0
             run_id, f"ingest API returned {response.status_code}: {response.text[:200]}"
         )
 
-    return response.json()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise TraceFetchError(run_id, f"ingest API returned invalid JSON: {exc}") from exc
+
+    return _validate_trace_data(data, run_id)
 
 
-def load_run_from_file(path: Union[str, "Path"]) -> dict:
-    """Load a recorded trace from a local JSON file instead of the ingest API.
-
-    Accepts the same shape `fetch_run()` returns — a full `GET /v1/runs/{run_id}`
-    `RunDetailOut` dump, or just `{"spans": [...]}`, since that's all
-    `replay_mode()` actually reads. Raises `TraceFetchError` uniformly (the
-    same exception type `fetch_run()` raises) for a missing file, invalid
-    JSON, or a body missing the required `spans` key — one exception type
-    for the CLI to catch regardless of which loading path was used.
-    """
+def load_run_from_file(path: Union[str, Path]) -> dict:
+    """Load and validate a full run export or a minimal {"spans": [...]} file."""
     file_path = Path(path)
     label = str(file_path)
 
@@ -77,11 +124,4 @@ def load_run_from_file(path: Union[str, "Path"]) -> dict:
     except json.JSONDecodeError as exc:
         raise TraceFetchError(label, f"'{file_path}' is not valid JSON: {exc}") from exc
 
-    if not isinstance(data, dict) or "spans" not in data:
-        raise TraceFetchError(
-            label,
-            f"'{file_path}' is missing the required 'spans' key "
-            "(expected the same shape as GET /v1/runs/{run_id})",
-        )
-
-    return data
+    return _validate_trace_data(data, label)
