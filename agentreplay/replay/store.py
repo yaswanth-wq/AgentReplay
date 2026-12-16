@@ -92,7 +92,10 @@ def _validate_replayable_span(data: dict, index: int, span_type: str) -> None:
         raise ValueError(
             f"invalid trace at spans[{index}].type: expected a string"
         )
-    if actual_type != span_type:
+    # Validate every replayable span in the trace, not only the span type
+    # this RecordedRun instance indexes. A trace may be indexed more than once
+    # (for example, once for LLM calls and once for policy metadata).
+    if actual_type not in _REPLAYABLE_SPAN_TYPES:
         return
 
     location = f"spans[{index}]"
@@ -127,7 +130,7 @@ def _validate_replayable_span(data: dict, index: int, span_type: str) -> None:
 class RecordedRun:
     """A loaded trace (or subset of it), grouped into per-call-site queues.
 
-    span_type selects which span kind this run indexes: "llm" or "tool".
+    span_type selects which span kind this run indexes.
     """
 
     def __init__(self, spans: List[Any], span_type: str = "llm") -> None:
@@ -135,12 +138,6 @@ class RecordedRun:
             raise ValueError(
                 f"invalid trace: spans must be a list, got {type(spans).__name__}"
             )
-        if span_type not in _REPLAYABLE_SPAN_TYPES:
-            raise ValueError(
-                f"span_type must be one of {sorted(_REPLAYABLE_SPAN_TYPES)}, "
-                f"got {span_type!r}"
-            )
-
         coerced = []
         for index, raw in enumerate(spans):
             data = _coerce_span(raw, index)
