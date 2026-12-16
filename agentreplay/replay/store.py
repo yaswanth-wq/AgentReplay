@@ -88,6 +88,10 @@ def _coerce_span(raw: Any, index: int) -> dict:
 def _validate_replayable_span(data: dict, index: int, span_type: str) -> None:
     """Validate fields accessed directly by the replay matcher."""
     actual_type = data.get("type")
+    if actual_type is not None and not isinstance(actual_type, str):
+        raise ValueError(
+            f"invalid trace at spans[{index}].type: expected a string"
+        )
     if actual_type != span_type:
         return
 
